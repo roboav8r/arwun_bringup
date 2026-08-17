@@ -1,0 +1,235 @@
+# Arwun VIO / SLAM data-collection parameters.
+#
+#     ros2 launch arwun_bringup record.launch.py profile:=vio
+#
+# This is the emitter-off sibling of record_params.yaml. Use it when the bag is
+# intended for stereo-inertial VIO, SLAM, or structure from motion. Use
+# record_params.yaml when the bag is intended for depth.
+#
+# YOU CANNOT HAVE BOTH IN ONE BAG. The projector dots that make depth work on
+# untextured surfaces are the same dots that wreck frame-to-frame feature
+# tracking, and the choice is made at the sensor. See the emitter section below
+# for why, and record_params.yaml for the depth-side view of the same tradeoff.
+#
+# Every option value here was checked against this actual camera on 2026-08-16
+# (D435I, serial 026322071108, FW 5.17.3.10, IMU BMI055) with
+#
+#     rs-enumerate-devices -o
+#
+# Re-run that if you change cameras: option RANGES are per-unit and per-firmware
+# and this file sits close to several of them.
+#
+# The profile was then launched against that camera and every parameter below
+# read back with `ros2 param get /camera <name>` to confirm it was applied
+# rather than merely accepted. Streams measured at 30.03 / 30.02 Hz (infra1 /
+# infra2) and 200.13 Hz (imu). That readback step is not ceremony -- see the
+# exposure section for an option pair where the value sticks, reads back
+# correctly, and still does nothing.
+
+camera:
+  ros__parameters:
+    # --- streams ---
+    #
+    # COLOR AND DEPTH ARE OFF, and that is the point of this profile rather
+    # than an oversight. With the emitter off, depth is degraded exactly where
+    # you would want it indoors (blank walls), so recording it would cost the
+    # bulk of the disk budget for a product this profile has deliberately
+    # given up. Dropping both is what buys the endurance. Measured on a real
+    # bag, 2026-08-16, 39.3 s: 695.2 MiB, or 17.7 MiB/s -- 62 GiB/hour against
+    # record_params.yaml's 79 MB/s, which turns the 32-minute ceiling on this
+    # rig's 144 GB of free space into about 2.2 HOURS.
+    #
+    # THE FRAME DROPS ALSO GO AWAY. That same bag carried 1179 infra1 images
+    # against 1179 infra1 camera_info, and 1179/1179 for infra2 -- exactly
+    # matched, no shortfall. record_params.yaml loses 0.55-1.9% of color under
+    # rosbag2 write load; at a quarter of the payload rosbag2 simply keeps up.
+    # That matters more here than it did there, because VIO front-ends are far
+    # less forgiving of a hole in the stereo stream than a viewer is of a
+    # missing color frame.
+    #
+    # Turn color back on if you also want object tracking or place recognition
+    # off the same bag -- it is unaffected by the emitter either way, since the
+    # RGB sensor filters near-IR. It costs ~30 MB/s and re-introduces the
+    # rolling-shutter caveat. Depth is the one to leave alone.
+    enable_color: false
+    enable_depth: false
+    enable_infra1: true
+    enable_infra2: true
+
+    # 640x480 Y8 supports 90/60/30/15/6 Hz on this unit. Kept at 30 to match
+    # the profile that has actually been flown, but 60 is the upgrade to reach
+    # for first if VIO struggles on fast rotation: the CPU that made 640x480x60
+    # expensive in record_params.yaml was align_depth, which is off here, so
+    # the measurement in that file does not apply to this profile.
+    #
+    # Both are set even though depth is disabled. Keeping them equal is the
+    # 2026-08-14 lesson from record_params.yaml and costs nothing to honour.
+    depth_module.depth_profile: "640,480,30"
+    depth_module.infra_profile: "640,480,30"
+
+    # --- emitter ---
+    #
+    # 0 = off, 1 = laser, 2 = auto laser. (This unit reports a 0..2 range; the
+    # LED mode 3 in rs_option.h is not supported here.)
+    #
+    # WHY OFF: the projector is bolted to the camera, so its dot pattern is
+    # fixed in the CAMERA's frame, not the world's. Where a dot lands in the
+    # image depends only on the depth of the surface it hits -- not on where
+    # the camera is. Translate along a wall and the real texture flows past
+    # while the dots sit nearly still. A corner detector locks onto the dots
+    # because they are the highest-contrast thing in frame, and those features
+    # then report near-zero motion. The result is underestimated translation
+    # and collapsed scale, from a front-end that looks healthy the whole time
+    # because it is tracking hundreds of rock-solid features. It fails silently
+    # and confidently, which is the worst way for this to go wrong.
+    #
+    # What the dots do NOT break, worth knowing for the bags already recorded:
+    # infra1 and infra2 see the same dots from the same projector at the same
+    # instant, so intra-frame stereo matching is helped, not hurt. Bags taken
+    # with record_params.yaml remain fully usable for offline stereo,
+    # calibration and noise modelling. It is only correspondence ACROSS TIME
+    # that the dots poison.
+    depth_module.emitter_enabled: 0
+
+    # Not used here, but this unit does support it (Emitter On Off, 0..1), so
+    # the option is real if you ever want depth and clean IR from one run. Two
+    # costs before you reach for it: it halves the effective rate of both
+    # products, and demuxing the frames afterwards needs the per-frame emitter
+    # flag (RS2_FRAME_METADATA_FRAME_LASER_POWER_MODE), which arrives on the
+    # /camera/<stream>/metadata topics -- not recorded by either profile, and
+    # frequently unavailable at all on Jetson with the RSUSB backend, which is
+    # the backend this rig requires for its IMU. Verify the metadata topics
+    # actually carry the flag on THIS rig before planning a collection around
+    # it, because without it the on and off frames are indistinguishable in
+    # post and the whole run is wasted.
+    depth_module.emitter_on_off: false
+
+    # HDR pinned off explicitly. It is off by default, but librealsense's HDR
+    # config saves and restores emitter_on_off behind your back
+    # (src/hdr-config.cpp:345), so leaving it unstated puts a second writer on
+    # the setting this entire profile depends on.
+    depth_module.hdr_enabled: false
+
+    # --- exposure ---
+    #
+    # THIS IS WHAT ACTUALLY BITES INDOORS, not darkness. Moderate room light
+    # plus auto-exposure pushes exposure time up toward the frame period --
+    # 33 ms at 30 fps. A global shutter held open for 33 ms while the rig
+    # rotates gives full-frame motion blur, which throws away the exact
+    # property the IR pair was recorded for. Detectors tolerate noise far
+    # better than blur, so cap the time and let gain take up the slack.
+    #
+    # THE LIMIT DOES NOTHING WITHOUT THE TOGGLE. `Auto Exposure Limit` and
+    # `Auto Exposure Limit Toggle` are separate options on this camera and the
+    # toggle defaults to 0. Setting the limit alone is silently ignored -- the
+    # parameter accepts the value, `ros2 param get` reads it back, and exposure
+    # still runs to frame time. The limit already sits at 8500 us by default,
+    # so on this unit turning the toggle on IS the change; the explicit value
+    # is here to survive a camera whose default differs.
+    depth_module.enable_auto_exposure: true
+    depth_module.auto_exposure_limit_toggle: true
+    depth_module.auto_exposure_limit: 8500      # microseconds; 1..165000 here
+
+    # --- IMU ---
+    # Same RSUSB-librealsense requirement as record_params.yaml: the stock apt
+    # build enumerates no Motion Module on this kernel and /camera/imu never
+    # appears, with everything else streaming normally. record.launch.py points
+    # the driver at the source build and warns if it is missing.
+    enable_gyro: true
+    enable_accel: true
+
+    # This unit reports Accel @ 250/63 Hz and Gyro @ 400/200 Hz.
+    #
+    # ACCEL IS RAISED FROM ITS 63 Hz DEFAULT and you cannot see that on
+    # `ros2 topic hz`. unite_imu_method 2 interpolates accel up to the gyro
+    # timestamps, so /camera/imu publishes at the GYRO rate -- 200 Hz -- with
+    # accel at 63 or at 250. The topic rate is identical either way; what
+    # changes is whether 200 Hz of accel samples carry 250 Hz of information
+    # or 63 Hz of it smeared across the gap. Preintegration cares. To confirm
+    # this took effect you have to read the parameter back or run with
+    # unite_imu_method 0 and watch /camera/accel/sample directly.
+    #
+    # Gyro left at 200 because that is the rate this rig has actually verified
+    # (README, 310 s at 198.5 Hz). 400 is supported and would help
+    # preintegration further for negligible disk; it is simply untested here.
+    accel_fps: 250
+    gyro_fps: 200
+
+    # 2 = linear_interpolation, merging gyro+accel onto one /camera/imu. Most
+    # D435i VIO front-ends expect exactly this. Note that it FABRICATES accel
+    # samples at gyro timestamps -- if you move to an estimator that would
+    # rather have raw measurements, set 0 and record
+    # /camera/gyro/sample and /camera/accel/sample instead of /camera/imu.
+    unite_imu_method: 2
+
+    # --- derived ---
+    # Nothing to align with color and depth off.
+    align_depth.enable: false
+    enable_sync: true
+
+    # --- time ---
+    # VIO needs images and IMU on one clock. Global time maps device time onto
+    # host time inside librealsense. It defaults to 1 on all three sensors of
+    # this camera, so these are pins rather than changes -- but a bag recorded
+    # with it off is not repairable in post, which makes it worth stating.
+    depth_module.global_time_enabled: true
+    motion_module.global_time_enabled: true
+
+    # --- frames ---
+    publish_tf: true
+    tf_publish_rate: 0.0
+
+    initial_reset: true
+
+joy_linux:
+  ros__parameters:
+    dev: "/dev/input/js0"
+    deadzone: 0.05
+    autorepeat_rate: 20.0
+    coalesce_interval: 0.01
+
+record_controller:
+  ros__parameters:
+    output_dir: "~/arwun_bags"
+    # Distinct prefix so VIO bags are told apart from depth bags at a glance.
+    # They are NOT interchangeable -- a bag from this profile has no depth and
+    # no color, and a bag from record_params.yaml has dotted IR. Sorting that
+    # out from `ros2 bag info` after a field day is worse than a prefix.
+    bag_prefix: "arwun_vio"
+    storage_id: "mcap"
+
+    toggle_button: 7
+    debounce_sec: 0.4
+
+    extra_record_args: ["--max-bag-size", "2000000000"]
+
+    topics:
+      - "/camera/infra1/image_rect_raw"
+      - "/camera/infra1/camera_info"
+      - "/camera/infra2/image_rect_raw"
+      - "/camera/infra2/camera_info"
+      # Both are named against depth, which this profile disables, so it is
+      # fair to expect them to vanish -- they do NOT. Verified publishing and
+      # landing in a bag on 2026-08-16 with enable_depth false, one latched
+      # message each, carrying translation -0.05004743 m: the 50.0474 mm
+      # stereo baseline this unit reports.
+      #
+      # The baseline also reaches you a second way, through
+      # /camera/infra2/camera_info, whose projection matrix carries
+      # P[3] = -fx * baseline = -19.0201 (infra1's P[3] is 0, as it should be
+      # for the left camera of a rectified pair). Either source is enough, and
+      # having two is worth it: a stereo pair whose baseline you cannot
+      # establish is a monocular pair that cost you twice the disk.
+      - "/camera/extrinsics/depth_to_infra1"
+      - "/camera/extrinsics/depth_to_infra2"
+      - "/camera/imu"
+      - "/joy"
+      - "/arwun/recording_status"
+      - "/tf"
+      - "/tf_static"
+
+record_indicator:
+  ros__parameters:
+    led_pin: 0
+    blink_hz: 2.0
+    banner: true

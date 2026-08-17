@@ -8,10 +8,18 @@ recorder comes up idle so you can verify topics before burning disk.
 
 Useful overrides:
 
+    profile:=vio                    emitter-off IR+IMU capture for VIO/SLAM
     output_dir:=/media/ssd/bags     write bags somewhere other than ~/arwun_bags
     joy_dev:=/dev/input/js1         if the controller enumerates elsewhere
     camera:=false                   bring up everything but the D435i
     urdf:=/abs/path/to.urdf         non-default robot description
+
+PROFILES SELECT WHAT THE BAG IS FOR, and the two on offer are mutually
+exclusive at the sensor. `profile:=record` (the default) keeps the projector on
+for depth, which puts its dot pattern into the IR pair and ruins frame-to-frame
+feature tracking. `profile:=vio` turns the projector off and drops color and
+depth, giving clean global-shutter stereo plus IMU. Each config file explains
+the trade from its own side.
 
 THE IMU NEEDS A NON-STOCK LIBREALSENSE. This Jetson's kernel ships none of the
 hid_sensor_* modules, so the apt build of librealsense enumerates no Motion
@@ -39,14 +47,39 @@ from launch_ros.actions import Node
 
 
 def _setup(context):
+    bringup_share = get_package_share_directory('arwun_bringup')
     description_share = get_package_share_directory('arwun_description')
 
     params_file = LaunchConfiguration('params_file').perform(context)
+    profile = LaunchConfiguration('profile').perform(context)
     output_dir = LaunchConfiguration('output_dir').perform(context)
     joy_dev = LaunchConfiguration('joy_dev').perform(context)
     log_level = LaunchConfiguration('log_level').perform(context)
 
     actions = []
+
+    # --- profile -------------------------------------------------------
+    # params_file wins if given explicitly; otherwise the profile names it.
+    # Resolved here rather than in the argument's default_value so the lookup
+    # can fail loudly: a params file that does not exist is not a launch error
+    # in ROS 2, it is an empty parameter set, and the camera would come up on
+    # driver defaults -- emitter on, color and depth streaming -- while looking
+    # entirely healthy. That is the same silent-fallback shape as the
+    # librealsense swap below and is worth the extra few lines to refuse.
+    if not params_file:
+        params_file = os.path.join(
+            bringup_share, 'config', f'{profile}_params.yaml')
+        if not os.path.isfile(params_file):
+            available = sorted(
+                name[:-len('_params.yaml')]
+                for name in os.listdir(os.path.join(bringup_share, 'config'))
+                if name.endswith('_params.yaml'))
+            raise RuntimeError(
+                f'profile:={profile} resolves to {params_file}, which does '
+                f'not exist. Available profiles: {", ".join(available)}. '
+                'Pass params_file:=/abs/path.yaml to use a config from '
+                'outside the package.')
+    actions.append(LogInfo(msg=f'Loading parameters from {params_file}'))
 
     # --- camera -------------------------------------------------------
     # Point the driver at the RSUSB-backend librealsense (see module docstring).
@@ -134,15 +167,20 @@ def _setup(context):
 
 
 def generate_launch_description():
-    bringup_share = get_package_share_directory('arwun_bringup')
     description_share = get_package_share_directory('arwun_description')
 
     return LaunchDescription([
         DeclareLaunchArgument(
-            'params_file',
-            default_value=os.path.join(
-                bringup_share, 'config', 'record_params.yaml'),
-            description='YAML with camera, joystick and recorder parameters.'),
+            'profile', default_value='record',
+            description='Which config/<profile>_params.yaml to load. '
+                        '"record" = depth capture, projector on. '
+                        '"vio" = emitter off, IR stereo + IMU only.'),
+        # Empty by default so `profile` can name it; see _setup. An explicit
+        # value here overrides the profile and may point outside the package.
+        DeclareLaunchArgument(
+            'params_file', default_value='',
+            description='YAML with camera, joystick and recorder parameters. '
+                        'Overrides `profile` when set.'),
         DeclareLaunchArgument(
             'output_dir', default_value='~/arwun_bags',
             description='Directory that bags are written into.'),
